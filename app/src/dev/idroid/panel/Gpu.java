@@ -35,7 +35,7 @@ final class Gpu {
     // Abstract socket names are shared with other boots, including hosts started by run-as.
     // Never reuse a name across launches, even when retrying the same device and driver.
     static String newSocket(boolean probe) {
-        return (probe ? "@dev.idroid.panel.gpu-probe." : "@dev.idroid.panel.gpu.") + UUID.randomUUID();
+        return (probe ? "@dev.idroid.panel.xring.gpu-probe." : "@dev.idroid.panel.xring.gpu.") + UUID.randomUUID();
     }
 
     /** The Metal bundle: the phone's, the watch's, and macOS's (Contents/MacOS layout). */

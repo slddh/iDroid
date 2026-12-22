@@ -1,0 +1,175 @@
+# 在 GitHub Actions ubuntu-24.04 上构建小米平板 7 Ultra 并存测试包 (dev.idroid.panel.xring)
+# 复用官方 iDroid-beta.apk (b39c8ec) 中的 guest/bundle 和 Turnip/PanVK .so，无需 macOS/Xcode runner。
+name: Build XRing Test APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'test/**'
+
+permissions:
+  contents: read
+
+env:
+  RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+  BETA_APK_URL: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
+  BETA_APK_SHA256: bda25163e1010e6334612c5c76fd081b40471a9e2ac5d9df52f66d8b8ff7c5e5
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 Android 工具链与依赖
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
+          test -f "$JAR"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - name: 复用官方 Beta APK 的 guest/bundle 与驱动库
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/beta /tmp/beta-unpack
+          curl -fsSL "$BETA_APK_URL" -o /tmp/beta/iDroid-beta.apk
+          echo "$BETA_APK_SHA256  /tmp/beta/iDroid-beta.apk" | sha256sum -c -
+          unzip -q /tmp/beta/iDroid-beta.apk -d /tmp/beta-unpack
+
+          mkdir -p build/camera build/guest-airplay build/guest-audio build/guest-gamepad \
+            build/guest-audio-mac build/guest-installer build/guest-dns build/guest-location \
+            build/gpu/bundle build/gpu/bundle-watch build/gpu/bundle-mac build/gpu/driver
+
+          cp /tmp/beta-unpack/assets/camera/ISP.mediacapture build/camera/
+          cp /tmp/beta-unpack/assets/airplay/H264H7.videoencoder build/guest-airplay/
+          cp -R /tmp/beta-unpack/assets/audio/iDroidAudio.driver build/guest-audio/
+          cp -R /tmp/beta-unpack/assets/gamepad/GamepadOutput.plugin build/guest-gamepad/
+          cp -R /tmp/beta-unpack/assets/audio-mac/iDroidAudio.driver build/guest-audio-mac/
+          cp /tmp/beta-unpack/assets/daemons/idroid-installd build/guest-installer/
+          cp /tmp/beta-unpack/assets/daemons/idroid-pkgclient build/guest-installer/
+          cp /tmp/beta-unpack/assets/daemons/idroid-map-snapshot.dylib build/guest-installer/
+          cp /tmp/beta-unpack/assets/daemons/idroid-sensors.dylib build/guest-installer/
+          cp /tmp/beta-unpack/assets/daemons/idroid-dns build/guest-dns/
+          cp /tmp/beta-unpack/assets/daemons/idroid-location build/guest-location/
+          cp /tmp/beta-unpack/assets/daemons-mac/idroid-dns build/guest-dns/idroid-dns-mac
+          cp /tmp/beta-unpack/assets/daemons-mac/idroid-mac-input build/guest-installer/
+          mkdir -p build/guest-installer/share
+          cp -R /tmp/beta-unpack/assets/share/Payload build/guest-installer/share/
+          cp -R /tmp/beta-unpack/assets/gpu/reims-graphics.bundle build/gpu/bundle/
+          cp -R /tmp/beta-unpack/assets/gpu-watch/reims-graphics.bundle build/gpu/bundle-watch/
+          cp -R /tmp/beta-unpack/assets/gpu-mac/reims-graphics.bundle build/gpu/bundle-mac/
+          cp /tmp/beta-unpack/lib/arm64-v8a/libidroid_vulkan.so build/gpu/driver/
+          cp /tmp/beta-unpack/lib/arm64-v8a/libvulkan_freedreno.so build/gpu/driver/
+          cp /tmp/beta-unpack/lib/arm64-v8a/libvulkan_panfrost.so build/gpu/driver/
+          cp /tmp/beta-unpack/assets/NOTICES.txt build/gpu/driver/LICENSES.txt
+          ls -lh build/gpu/driver/
+
+      - uses: actions/cache/restore@v4
+        id: gpu-dist
+        with:
+          path: build/gpu/dist
+          key: xring-gpu-dist-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
+      - uses: actions/cache/restore@v4
+        id: gpu
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: xring-gpu-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          restore-keys: xring-gpu-linux-
+
+      - name: 拉取并打补丁 GPU 源码
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ -f "$IDX" ]; then touch -r "$IDX" "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh reims-vgpu metal2vulkan; then
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" "$IDX"
+            fi
+          else
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+            scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          fi
+          cd work/src/reims-vgpu
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - name: 编译 ikernel
+        run: scripts/build.sh
+
+      - name: 编译 libreims_vgpu.so
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+
+      - uses: actions/cache/save@v4
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/dist
+          key: ${{ steps.gpu-dist.outputs.cache-primary-key }}
+
+      - uses: actions/cache/save@v4
+        if: steps.gpu-dist.outputs.cache-hit != 'true' && steps.gpu.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: ${{ steps.gpu.outputs.cache-primary-key }}
+
+      - name: 编译 gpu-host
+        run: scripts/build-gpu.sh host
+
+      - name: 编译只读 Vulkan/dma_heap 探针 vkprobe
+        run: |
+          mkdir -p out
+          CC=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android29-clang)
+          "$CC" -O2 -Wall -Wextra -fPIE -pie -o out/vkprobe tools/vkprobe/vkprobe.c -lvulkan
+
+      - name: 打包并签名测试 APK (dev.idroid.panel.xring)
+        run: |
+          scripts/build-apk.sh | tee build/apk.log
+          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          unzip -l build/apk/idroid.apk > build/apk-contents.txt
+          for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so libreims_vgpu.so libgpuhost.so libikernel.so; do
+            grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt || { echo "::error::APK 缺少 $lib"; exit 1; }
+          done
+          cp build/apk/idroid.apk out/iDroid-xring-test.apk
+          (cd out && sha256sum iDroid-xring-test.apk vkprobe | tee iDroid-xring-test.sha256)
+
+      - name: 运行 GpuDriverTest
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/gpu-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
+          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iDroid-xring-test
+          path: out/
+          if-no-files-found: error
