@@ -15,7 +15,7 @@ env:
   RVG_COMMITTED_METALLIBS: 1
   NDK_VERSION: 29.0.14206865
   BETA_APK_URL: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk
-  BETA_APK_SHA256: bda25163e1010e6334612c5c76fd081b40471a9e2ac5d9df52f66d8b8ff7c5e5
+  BETA_APK_SHA256_URL: https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk.sha256
 
 jobs:
   build:
@@ -48,7 +48,9 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/beta /tmp/beta-unpack
           curl -fsSL "$BETA_APK_URL" -o /tmp/beta/iDroid-beta.apk
-          echo "$BETA_APK_SHA256  /tmp/beta/iDroid-beta.apk" | sha256sum -c -
+          curl -fsSL "$BETA_APK_SHA256_URL" -o /tmp/beta/iDroid-beta.apk.sha256
+          cat /tmp/beta/iDroid-beta.apk.sha256
+          (cd /tmp/beta && sha256sum -c iDroid-beta.apk.sha256)
           unzip -q /tmp/beta/iDroid-beta.apk -d /tmp/beta-unpack
 
           mkdir -p build/camera build/guest-airplay build/guest-audio build/guest-gamepad \
